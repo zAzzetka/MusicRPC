@@ -41,6 +41,57 @@ def log_path() -> Path:
 STATUS_DISPLAY_CHOICES = ("name", "details", "state")
 TOGETHER_MODES = ("off", "host", "guest")
 
+# --- горячие клавиши оверлея -------------------------------------------------
+HOTKEY_MODIFIERS = {"ctrl": "control", "ctl": "control", "control": "control",
+                    "alt": "alt", "option": "alt",
+                    "shift": "shift", "win": "windows", "meta": "windows",
+                    "cmd": "windows", "super": "windows"}
+HOTKEY_KEYS = {str(d): str(d) for d in range(10)}
+HOTKEY_KEYS.update({f"f{n}": f"f{n}" for n in range(1, 25)})
+HOTKEY_KEYS.update({"space": "space", "tab": "tab", "enter": "enter", "return": "enter",
+                    "esc": "esc", "escape": "esc", "up": "up", "down": "down",
+                    "left": "left", "right": "right",
+                    "media_play_pause": "media_play_pause", "play": "media_play_pause"})
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_hotkey(spec: str) -> tuple | None:
+    """Разбирает «ctrl+alt+m» в кортеж для keyboard.add_hotkey; None, если разобрать не удалось.
+
+    Нужен хотя бы один модификатор — иначе программа перехватывала бы обычную клавишу и
+    мешала печатать.
+    """
+    mods, key = [], None
+    for part in (spec or "").lower().replace(",", "+").split("+"):
+        part = part.strip()
+        if not part:
+            continue
+        if part in HOTKEY_MODIFIERS:
+            name = HOTKEY_MODIFIERS[part]
+            if name not in mods:
+                mods.append(name)
+        elif key is None and len(part) == 1 and (part.isalnum()):
+            key = part
+        elif key is None and part in HOTKEY_KEYS:
+            key = HOTKEY_KEYS[part]
+        else:
+            return None
+    if not mods or key is None:
+        return None
+    return (*mods, key)
+
+
+def normalize_hotkey(spec: str) -> str:
+    """«CTRL + Alt + M» → «ctrl+alt+m»; пустая строка, если комбинация некорректная."""
+    combo = parse_hotkey(spec)
+    return "+".join(combo) if combo else ""
+
 
 @dataclass
 class Config:
@@ -81,10 +132,19 @@ class Config:
     together_auto_open: bool = False     # гость: открывать трек хоста в браузере, когда у вас играет другой
     together_suffix: str = "· вместе с {name}"   # добавка ко второй строке статуса; {name} — имя хоста
 
+    # --- Оверлей (как Shift+Tab в Steam) ---
+    overlay_enabled: bool = True       # показывать оверлей по горячей клавише
+    overlay_hotkey: str = "ctrl+alt+m" # какие кнопки нажимать (ctrl, alt, shift, win + буква/цифра/F1…)
+    overlay_browser_home: str = "https://music.yandex.ru/my"  # стартовая страница браузера в оверлее
+    overlay_width_pct: int = 72        # ширина окна, % от ширины экрана (30…95)
+    overlay_height_pct: int = 72       # высота окна, % от высоты экрана (30…95)
+    overlay_opacity: float = 0.94      # прозрачность окна (0.6…1.0)
+
     # --- Прочее ---
     poll_interval: float = 2.0     # как часто опрашивать плеер, сек
     autostart: bool = False        # запуск вместе с Windows
     yandex_token: str = ""         # необязательно: OAuth-токен, если обложки и ссылки не находятся
+    collect_stats: bool = True     # вести статистику прослушанного (history.json рядом с config.json)
 
 
 _DEFAULTS = Config()
@@ -127,6 +187,14 @@ def sanitize(cfg: Config) -> Config:
     cfg.together_name = cfg.together_name.strip()[:32]
     cfg.together_broker = cfg.together_broker.strip()
     cfg.together_suffix = cfg.together_suffix.strip()[:64]
+    cfg.overlay_hotkey = normalize_hotkey(cfg.overlay_hotkey) or "ctrl+alt+m"
+    cfg.overlay_browser_home = cfg.overlay_browser_home.strip()[:300]
+    cfg.overlay_width_pct = min(max(_as_int(cfg.overlay_width_pct, 72), 30), 95)
+    cfg.overlay_height_pct = min(max(_as_int(cfg.overlay_height_pct, 72), 30), 95)
+    try:
+        cfg.overlay_opacity = min(max(float(cfg.overlay_opacity), 0.6), 1.0)
+    except (TypeError, ValueError):
+        cfg.overlay_opacity = 0.94
     return cfg
 
 
