@@ -159,8 +159,10 @@ class MediaReader:
         return [t for t, _ in await self._pairs(include_empty=True)]
 
     async def send_command(self, filters, action: str, value: float | None = None) -> bool:
-        """Управляет тем же плеером, что и read(): action = play | pause | seek (value — секунды).
+        """Управляет тем же плеером, что и read().
 
+        action: play | pause | next | previous | seek. Для seek значение — секунды от начала трека,
+        а отрицательное — перемотка назад от текущей позиции (на сколько — уточните у вызывающего).
         Возвращает True, если плеер принял команду. Не все плееры разрешают перемотку.
         """
         pairs = [p for p in await self._pairs() if matches(p[0].app_id, filters)]
@@ -174,10 +176,87 @@ class MediaReader:
                 return bool(controls.is_play_enabled and await session.try_play_async())
             if action == "pause":
                 return bool(controls.is_pause_enabled and await session.try_pause_async())
+            if action == "next":
+                return bool(controls.is_next_enabled and await session.try_skip_next_async())
+            if action == "previous":
+                return bool(controls.is_previous_enabled and await session.try_skip_previous_async())
             if action == "seek":
-                ticks = int(max(float(value or 0.0), 0.0) * 10_000_000)  # SMTC считает в 100-наносекундных «тиках»
+                seconds = float(value or 0.0)
+                if seconds < 0:  # относительная перемотка назад от того, что показывает плеер
+                    timeline = session.get_timeline_properties()
+                    seconds = max(_to_seconds(getattr(timeline, "position", 0)) + seconds, 0.0)
+                ticks = int(seconds * 10_000_000)  # SMTC считает в 100-наносекундных «тиках»
                 return bool(controls.is_playback_position_enabled
                             and await session.try_change_playback_position_async(ticks))
         except Exception as e:
             log.debug("Команда %s не выполнена: %s", action, e)
         return False
+
+
+def format_position(seconds: float) -> str:
+    """Минуты:секунды для меню «Управление плеером»."""
+    seconds = int(max(float(seconds or 0.0), 0.0))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+class MediaControls:
+    """Кнопки перемотки для любого плеера, даже если сам плеер перемотку не поддерживает.
+
+    SMTC умеет только play/pause/next/previous; `seek` есть не везде (в браузере часто нет).
+    Поэтому доводим позицию так: если нужно отстать больше чем на пару секунд — ставим трек
+    на паузу и ждём, если забежали вперёд — перематываем назад кнопкой previous несколько раз
+    (обычные плееры при этом возвращают трек в начало), затем снова играем. Точно работает там,
+    где есть обычный порядок треков; если плеер запутается, программа просто продолжит показывать
+    статус — управление всегда можно выключить в настройках.
+    """
+
+    BACK_SECONDS = 10.0   # насколько «перематываем назад» одним нажатием previous
+    TOLERANCE = 2.5       # дальше чего вообще вмешиваемся
+
+    def __init__(self, reader: MediaReader):
+        self.reader = reader
+        self._waiting_until = 0.0   # конец паузы, которой догоняем отставание
+
+    async def sync(self, filters, target: float, now: float) -> bool:
+        """Подводит локальный плеер к позиции `target` (секунды от начала трека). True — что-то сделали."""
+        pairs = [p for p in await self.reader._pairs() if matches(p[0].app_id, filters)]
+        pick = _pick(pairs)
+        if pick is None:
+            return False
+        track, session = pick
+        if now < self._waiting_until:
+            if not track.playing and abs(track.position - target) <= self.TOLERANCE:
+                self._waiting_until = 0.0
+                return await self._command(session, "play")
+            return False
+        if not track.playing:
+            if target - track.position > self.TOLERANCE:
+                return await self._command(session, "play")
+            return False
+        drift = track.position - target          # + значит мы убежали вперёд
+        if drift > self.TOLERANCE:
+            back = max(int(round(drift / self.BACK_SECONDS)), 1)
+            ok = False
+            for _ in range(min(back, 6)):
+                ok |= await self._command(session, "previous")
+            self._waiting_until = now + 1.0      # даём плееру секунду перерисовать позицию
+            return ok
+        if target - track.position > self.TOLERANCE:
+            self._waiting_until = now + min(target - track.position, 900.0)
+            return await self._command(session, "pause")
+        return False
+
+    @staticmethod
+    async def _command(session, action: str) -> bool:
+        try:
+            controls = session.get_playback_info().controls
+            if action == "play":
+                return bool(controls.is_play_enabled and await session.try_play_async())
+            if action == "pause":
+                return bool(controls.is_pause_enabled and await session.try_pause_async())
+            if action == "previous":
+                return bool(controls.is_previous_enabled and await session.try_skip_previous_async())
+        except Exception as e:
+            log.debug("Команда %s не выполнена: %s", action, e)
+        return False
+
