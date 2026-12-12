@@ -27,7 +27,8 @@ except ImportError:  # pragma: no cover
 from .config import ConfigStore
 from .covers import CoverResolver, Resolved
 from .history import History
-from .media import MediaReader, Track
+from .media import MediaControls, MediaReader, Track
+from .stats import StatsStore, build_report
 from .status import Status
 from .together import SyncState, Together, open_url, plan_sync
 
@@ -201,6 +202,7 @@ class Worker:
         clock=time.time,
         together=None,
         history=None,
+        stats=None,
     ):
         self.store = store
         self.status = status
@@ -208,6 +210,8 @@ class Worker:
         self.resolver = resolver or CoverResolver(lambda: self.store.get().yandex_token)
         self.together = together if together is not None else Together(on_change=self.wake)
         self.history = history if history is not None else History()
+        self.stats = stats if stats is not None else StatsStore(store.path.parent / "history.json")
+        self.controls = MediaControls(self.reader)
         self._rpc_factory = rpc_factory or _default_rpc_factory
         self._clock = clock
 
@@ -237,6 +241,12 @@ class Worker:
         self._read_error = None
         self._sync = SyncState()
         self._current = (None, None, None)   # (что показано, ссылка на трек, имя хоста)
+
+        # --- для статистики и ручного управления ---
+        self._last_track_key = None          # ключ трека с прошлой позиции плеера
+        self._last_seen = 0.0                # время прошлого тика (для «сколько послушано»)
+        self._manual_until = 0.0             # до этого момента «слушать вместе» не трогает плеер
+        self._report_cache: tuple = (0.0, "")
 
     # -- управление из других потоков --------------------------------------
     def run_forever(self) -> None:
@@ -269,6 +279,30 @@ class Worker:
     def current(self) -> tuple:
         """(показанный трек | None, ссылка на него | None, имя хоста | None) — для меню в трее."""
         return self._current
+
+    def player_command(self, action: str, value: float | None = None):
+        """Дать команду плееру из меню трея. Возвращает concurrent.futures.Future(bool).
+
+        После ручной команды несколько секунд «слушать вместе» не трогает плеер, чтобы синхронизация
+        не спорила с пользователем.
+        """
+        cfg = self.store.get()
+        if action in ("skip", "seek_back"):
+            value = -(value or 15.0) if action == "seek_back" else value
+            action = "seek" if action == "seek_back" else "next"
+
+        async def run() -> bool:
+            ok = await self.reader.send_command(cfg.app_filters, action, value)
+            if ok:
+                self._manual_until = self._clock() + 6.0
+                self.wake()   # сразу пересчитаём статус и статистику
+            return ok
+
+        if self._loop is None:
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+            fut.set_result(False)
+            return fut
+        return asyncio.run_coroutine_threadsafe(run(), self._loop)
 
     # -- основной цикл ------------------------------------------------------
     async def _main(self) -> None:
@@ -332,10 +366,46 @@ class Worker:
             resolved = await self._resolve(local) if local is not None else Resolved()
             self.together.publish_local(local, resolved.cover_url, resolved.track_url, now)
         elif cfg.together_mode == "guest" and remote is not None:
+            if now < self._manual_until:
+                return  # пользователь сам крутит плеер из меню — не спорим с ним
             actions = plan_sync(local, remote, now, self._sync,
                                 sync_player=cfg.together_sync_player, auto_open=cfg.together_auto_open)
             for action in actions:
                 await self._do_sync(cfg, remote, action, now)
+
+    # -- статистика -----------------------------------------------------------
+    def _account_listening(self, track: Track | None, now: float) -> None:
+        """Считаем, сколько реально послушано. Считаем только «игру на самом деле»:
+        трек тот же и playing=True — прибавляем секунды; сменился трек — записываем переключение."""
+        gap = min(max(now - self._last_seen, 0.0), 15.0) if self._last_seen else 0.0
+        self._last_seen = now
+        if track is None:
+            self._last_track_key = None
+            return
+        key = track.key
+        if self.stats_enabled():
+            if track.playing:
+                if self._last_track_key == key and gap > 0:
+                    self.stats.add_seconds(track.artist, track.title, gap)
+                if self._last_track_key != key:
+                    self.stats.note_track(track.artist, track.title, track.app_id)
+            self._last_track_key = key
+        else:
+            self._last_track_key = None
+        self.stats.flush()
+
+    def stats_enabled(self) -> bool:
+        return bool(self.store.get().collect_stats)
+
+    def report(self, period_days: int = 0, top: int = 5) -> str:
+        """Текстовая сводка «что слушал». Кэш на 30 секунд — дёргают из меню при каждом открытии."""
+        now = time.time()
+        stamp, cached = self._report_cache
+        if cached and now - stamp < 30:
+            return cached
+        text = build_report(self.stats.snapshot(), period_days=period_days, top=top)
+        self._report_cache = (now, text)
+        return text
 
     async def _do_sync(self, cfg, remote, action: tuple, now: float) -> None:
         kind = action[0]
@@ -363,6 +433,7 @@ class Worker:
         self.together.tick(now)
 
         local, hidden, read_failed = await self._read_local(cfg)
+        self._account_listening(local, now)
         remote = self.together.remote(now) if cfg.together_mode == "guest" else None
         await self._together_step(cfg, local, remote, now)
 
@@ -424,6 +495,8 @@ class Worker:
             resolved = Resolved(None, resolved.track_url if resolved else None)
         self._current = (shown, resolved.track_url, label)
         self.history.add(shown.artist, shown.title, resolved.track_url or "")
+        if resolved.track_url:
+            self.stats.note_link(shown.artist, shown.title, resolved.track_url)
 
         activity = build_activity(shown, cfg, resolved, now, fallback_start=fallback_start, together_name=label)
         ok = await self._push(activity, now)
